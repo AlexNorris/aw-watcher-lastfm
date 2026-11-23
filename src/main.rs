@@ -7,7 +7,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crossbeam_channel::{self, RecvTimeoutError, TryRecvError};
 use log::{debug, error, info, warn};
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::env;
 use std::fs::DirBuilder;
 use std::process::exit;
@@ -27,20 +29,70 @@ static WHITESPACE: Lazy<Regex> = Lazy::new(||
     Regex::new(r"\s+").unwrap()
 );
 
-fn parse_time_string(time_str: &str) -> Option<TimeDelta> {
-    let re = Regex::new(r"^(\d+)([dhm])$").unwrap();
-    if let Some(caps) = re.captures(time_str) {
-        let amount: i64 = caps.get(1)?.as_str().parse().ok()?;
-        let unit = caps.get(2)?.as_str();
+#[derive(Deserialize, Debug)]
+struct TextValue {
+    #[serde(rename = "#text")]
+    text: String,
+    #[serde(default)]
+    mbid: Option<String>,
+}
 
-        match unit {
-            "d" => Some(TimeDelta::days(amount)),
-            "h" => Some(TimeDelta::hours(amount)),
-            "m" => Some(TimeDelta::minutes(amount)),
-            _ => None,
-        }
-    } else {
-        None
+#[derive(Deserialize, Debug)]
+struct TrackAttr {
+    nowplaying: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct TrackDate {
+    uts: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct Track {
+    name: String,
+    artist: TextValue,
+    album: TextValue,
+    #[serde(default)]
+    mbid: Option<String>,
+    #[serde(rename = "@attr")]
+    attr: Option<TrackAttr>,
+    date: Option<TrackDate>,
+}
+
+#[derive(Deserialize, Debug)]
+struct RecentTracksAttr {
+    #[serde(rename = "totalPages")]
+    total_pages: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct RecentTracks {
+    track: Vec<Track>,
+    #[serde(rename = "@attr")]
+    attr: Option<RecentTracksAttr>,
+}
+
+#[derive(Deserialize, Debug)]
+struct GetRecentTracksResponse {
+    recenttracks: Option<RecentTracks>,
+    error: Option<u64>,
+    message: Option<String>,
+}
+
+fn parse_time_string(time_str: &str) -> Option<TimeDelta> {
+    if time_str.is_empty() {
+        return None;
+    }
+    let (amount_str, unit) = time_str.split_at(time_str.len() - 1);
+    if amount_str.is_empty() || !amount_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let amount: i64 = amount_str.parse().ok()?;
+    match unit {
+        "d" => Some(TimeDelta::days(amount)),
+        "h" => Some(TimeDelta::hours(amount)),
+        "m" => Some(TimeDelta::minutes(amount)),
+        _ => None,
     }
 }
 
@@ -78,88 +130,130 @@ pub fn normalize_album(s: &str) -> String {
 fn sync_historical_data(
     client: &reqwest::blocking::Client,
     aw_client: &AwClient,
-    bucket_id: &str,
     username: &str,
     apikey: &str,
     from_time: TimeDelta,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let from_timestamp = (Utc::now() - from_time).timestamp();
-    info!(
-        "Starting historical sync for user '{}' from {} seconds ago",
-        username,
-        from_time.num_days()            + from_time.num_hours() / 24
-            + from_time.num_minutes() / 1440
-    );
-    let url = format!(
-        "https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user={}&api_key={}&format=json&limit=200&from={}",
-        username, apikey, from_timestamp
-    );
+    let from = Utc::now() - from_time;
 
-    let response = client.get(&url).send()?.error_for_status()?;
-    let v: Value = response.json()?;
-    if v.get("error").is_some() {
-        let msg = v
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("unknown error");
-        return Err(format!("last.fm API error: {}", msg).into());
-    }
-    if let Some(tracks) = v["recenttracks"]["track"].as_array() {
-        debug!("Syncing {} historical tracks from Last.fm...", tracks.len());
-        let mut synced_count = 0;
-        for track in tracks.iter().rev() {
-            let mut event_data: Map<String, Value> = Map::new();
-
-            event_data.insert("title".to_string(), track["name"].to_owned());
-            event_data.insert("artist".to_string(), track["artist"]["#text"].to_owned());
-            event_data.insert("album".to_string(), track["album"]["#text"].to_owned());
-
-            // Get timestamp from the track
-            if let Some(date) = track["date"]["uts"].as_str() {
-                if let Ok(timestamp) = date.parse::<i64>() {
-                    let mbid = track["mbid"].as_str().unwrap_or("");
-                    let artist = &normalize_artist(track["artist"]["#text"].as_str().unwrap_or(""));
-                    let track_name = &normalize_track(track["name"].as_str().unwrap_or(""));
-                    let album_name = &normalize_album(track["album"]["#text"].as_str().unwrap_or(""));
-                    let album_mbid = track["album"]["mbid"].as_str().unwrap_or("");
-
-                    debug!("Processing: {} - {}", artist, track_name);
-
-                    let duration = track_duration(
-                        &client, &apikey, mbid, artist, track_name, album_name, album_mbid,
-                    )
-                        .map(|ms| TimeDelta::milliseconds(ms))
-                        .unwrap_or_else(|| {
-                            debug!("Using 30s fallback for: {} - {}", artist, track_name);
-                            TimeDelta::seconds(30)
-                        });
-                    debug!(
-                        "Creating event for:\nartist: {}\ntrack: {}\nalbum: {}\nduration: {}\nalbum_mbid: {}\nmbid: {}\n",
-                        event_data.get("artist").and_then(|v| v.as_str()).unwrap_or(""), event_data.get("title").and_then(|v| v.as_str()).unwrap_or(""), event_data.get("album").and_then(|v| v.as_str()).unwrap_or(""), format_ms(duration.num_milliseconds() as u64), album_mbid, mbid
-                    );
-                    let event = Event {
-                        id: None,
-                        timestamp: DateTime::<Utc>::from_timestamp(timestamp, 0)
-                            .expect("Invalid timestamp"),
-                        duration,
-                        data: event_data,
-                    };
-
-                    aw_client
-                        .insert_event(bucket_id, &event)
-                        .unwrap_or_else(|e| {
-                            warn!("Error inserting historical event: {:?}", e);
-                        });
-
-                    synced_count += 1;
-                }
-            }
-        }
-        info!(
-            "Historical sync completed! Successfully synced {} events",
-            synced_count
+    // Events already in the bucket for this range, so re-syncing an
+    // overlapping range doesn't insert the same scrobbles twice
+    let existing: HashSet<(DateTime<Utc>, Value, Value)> = aw_client
+        .get_events("aw-watcher-lastfm", Some(from), None, None)?
+        .into_iter()
+        .map(|e| {
+            let title = e.data.get("title").cloned().unwrap_or(Value::Null);
+            let artist = e.data.get("artist").cloned().unwrap_or(Value::Null);
+            (e.timestamp, title, artist)
+        })
+        .collect();
+    let mut events = Vec::new();
+    let mut page = 1;
+    loop {
+        let url = format!(
+            "https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks&user={}&api_key={}&format=json&limit=200&from={}&page={}",
+            username,
+            apikey,
+            from.timestamp(),
+            page
         );
+
+        // The URL carries the api key; strip it so it can't reach the logs
+        let response = client
+            .get(&url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.without_url())?;
+        let res: GetRecentTracksResponse = response.json().map_err(|e| e.without_url())?;
+
+        if let Some(err) = res.error {
+            let msg = res.message.as_deref().unwrap_or("unknown error");
+            return Err(format!("last.fm API error (code {}): {}", err, msg).into());
+        }
+
+        let Some(recenttracks) = res.recenttracks else {
+            break;
+        };
+        let total_pages = recenttracks
+            .attr
+            .as_ref()
+            .and_then(|a| a.total_pages.parse::<u32>().ok())
+            .unwrap_or(1);
+        debug!(
+            "Fetched page {}/{} ({} tracks)",
+            page,
+            total_pages,
+            recenttracks.track.len()
+        );
+
+        for track in recenttracks.track {
+            // The now-playing track has no date; the real-time loop handles it
+            let Some(timestamp) = track
+                .date
+                .and_then(|d| d.uts.parse::<i64>().ok())
+                .and_then(|uts| DateTime::<Utc>::from_timestamp(uts, 0))
+            else {
+                continue;
+            };
+
+            let title = Value::from(track.name);
+            let artist = Value::from(track.artist.text);
+            if existing.contains(&(timestamp, title.clone(), artist.clone())) {
+                continue;
+            }
+
+            let mbid = track.mbid.as_deref().unwrap_or("");
+            let album_mbid = track.album.mbid.as_deref().unwrap_or("");
+            let normalized_artist = normalize_artist(artist.as_str().unwrap_or(""));
+            let normalized_track = normalize_track(title.as_str().unwrap_or(""));
+            let normalized_album = normalize_album(track.album.text.as_str());
+
+            debug!("Processing: {} - {}", normalized_artist, normalized_track);
+            let duration = track_duration(
+                client,
+                apikey,
+                mbid,
+                &normalized_artist,
+                &normalized_track,
+                &normalized_album,
+                album_mbid,
+            )
+            .map(TimeDelta::milliseconds)
+            .unwrap_or_else(|| {
+                debug!(
+                    "Using 30s fallback for: {} - {}",
+                    normalized_artist, normalized_track
+                );
+                TimeDelta::seconds(30)
+            });
+
+            let mut event_data: Map<String, Value> = Map::new();
+            event_data.insert("title".to_string(), title);
+            event_data.insert("artist".to_string(), artist);
+            event_data.insert("album".to_string(), Value::from(track.album.text));
+
+            events.push(Event {
+                id: None,
+                timestamp,
+                duration,
+                data: event_data,
+            });
+        }
+
+        if page >= total_pages {
+            break;
+        }
+        page += 1;
     }
+
+    // Pages come newest first; insert in chronological order
+    events.sort_by_key(|e| e.timestamp);
+    debug!("Syncing {} historical tracks...", events.len());
+
+    if !events.is_empty() {
+        aw_client.insert_events("aw-watcher-lastfm", events)?;
+    }
+    debug!("Historical sync completed!");
 
     Ok(())
 }
@@ -506,11 +600,11 @@ fn handle_lastfm_update(
     polling_interval: u64,
 ) {
     let response = client.get(url).send();
-    let v: Value = match response {
+    let res: GetRecentTracksResponse = match response {
         Ok(response) => match response.json() {
             Ok(json) => json,
             Err(e) => {
-                error!("Error parsing json: {}", e);
+                error!("Error parsing json: {}", e.without_url());
                 return;
             }
         },
@@ -520,29 +614,32 @@ fn handle_lastfm_update(
         }
     };
 
-    if v["recenttracks"]["track"][0]["@attr"]["nowplaying"].as_str() != Some("true") {
+    if let Some(err) = res.error {
+        let msg = res.message.as_deref().unwrap_or("unknown error");
+        error!("last.fm API error (code {}): {}", err, msg);
+        return;
+    }
+
+    let track = match res.recenttracks.as_ref().and_then(|rt| rt.track.first()) {
+        Some(t) => t,
+        None => {
+            debug!("No song is currently playing (empty track list)");
+            return;
+        }
+    };
+
+    let now_playing = track.attr.as_ref().and_then(|a| a.nowplaying.as_deref()) == Some("true");
+    if !now_playing {
         debug!("No song is currently playing");
         return;
     }
 
     let mut event_data: Map<String, Value> = Map::new();
-    debug!(
-        "Track: {} - {}",
-        v["recenttracks"]["track"][0]["name"], v["recenttracks"]["track"][0]["artist"]["#text"]
-    );
+    debug!("Track: {} - {}", track.name, track.artist.text);
 
-    event_data.insert(
-        "title".to_string(),
-        v["recenttracks"]["track"][0]["name"].to_owned(),
-    );
-    event_data.insert(
-        "artist".to_string(),
-        v["recenttracks"]["track"][0]["artist"]["#text"].to_owned(),
-    );
-    event_data.insert(
-        "album".to_string(),
-        v["recenttracks"]["track"][0]["album"]["#text"].to_owned(),
-    );
+    event_data.insert("title".to_string(), Value::from(track.name.clone()));
+    event_data.insert("artist".to_string(), Value::from(track.artist.text.clone()));
+    event_data.insert("album".to_string(), Value::from(track.album.text.clone()));
 
     let event = Event {
         id: None,
@@ -715,7 +812,7 @@ fn main() {
     if let Some(duration) = sync_duration {
         info!("Starting historical sync...");
         match sync_historical_data(
-            &client, &aw_client, &bucket_id, &username, &apikey, duration,
+            &client, &aw_client, &username, &apikey, duration,
         ) {
             Ok(_) => info!("Historical sync completed successfully"),
             Err(e) => warn!("Error during historical sync: {:?}", e),
